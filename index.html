@@ -1,0 +1,543 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Player Ship Canvas</title>
+    <style>
+        html,
+        body {
+            height: 100%;
+            margin: 0;
+        }
+        body {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: #111;
+        }
+        canvas {
+            background: #000;
+            display: block;
+        }
+        .game-over-overlay {
+            position: fixed;
+            left: 0;
+            top: 0;
+            right: 0;
+            bottom: 0;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            background: rgba(0, 0, 0, 0.7);
+            z-index: 9999;
+        }
+        .game-over-panel {
+            background: #111;
+            color: #fff;
+            padding: 24px 32px;
+            border-radius: 8px;
+            text-align: center;
+            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.6);
+        }
+        .game-over-panel h1 {
+            margin: 0 0 12px;
+            font-family: Arial, Helvetica, sans-serif;
+            font-size: 34px;
+        }
+        .game-over-panel button {
+            background: #4CAF50;
+            color: #fff;
+            border: none;
+            padding: 10px 18px;
+            font-size: 16px;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        .game-over-panel button:hover {
+            background: #45a049;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas" width="800" height="600" aria-label="Game canvas"></canvas>
+    <div id="gameOverOverlay" class="game-over-overlay">
+        <div class="game-over-panel">
+            <h1>GAME OVER</h1>
+            <div style="margin-bottom:10px">Your score: <span id="finalScore">0</span></div>
+            <button id="playAgainBtn">Play Again</button>
+        </div>
+    </div>
+
+    <script>
+        (function() {
+            const canvas = document.getElementById('gameCanvas');
+            const ctx = canvas.getContext('2d');
+
+            // Player ship
+            const ship = {
+                width: 40,
+                height: 12,
+                x: (canvas.width - 40) / 2,
+                y: canvas.height - 12 - 20,
+                speed: 300
+            };
+
+            const keys = { left: false, right: false };
+
+            // Game objects & state
+            let playerBullets = [];
+            let invaderBullets = [];
+            let lives = 3;
+            let gameOver = false;
+            let playerFireCooldown = 0;
+            let invaderFireTimer = 0.5 + Math.random() * 1.5;
+
+            // --- Invader sprites and formation ---
+            const invaderSprites = [
+                [
+                    "00011110000",
+                    "00111111000",
+                    "01111111100",
+                    "11111111110",
+                    "11111111110",
+                    "01101101100",
+                    "00100100100",
+                    "01000001000"
+                ],
+                [
+                    "00011000000",
+                    "00111100000",
+                    "01111110000",
+                    "11111111000",
+                    "11111111000",
+                    "01111110000",
+                    "01011010000",
+                    "10000001000"
+                ],
+                [
+                    "00100100100",
+                    "01111111100",
+                    "11111111110",
+                    "11111111110",
+                    "11111111110",
+                    "01101101100",
+                    "00100100100",
+                    "01000001000"
+                ]
+            ];
+
+            const invaderColors = ['#4CAF50', '#00BCD4', '#FFC107', '#E91E63', '#9C27B0'];
+
+            // Invader configuration – speed will be increased per wave
+            const invaderConfig = {
+                rows: 5,
+                cols: 11,
+                scale: 3,
+                spacingX: 12,
+                spacingY: 14,
+                topMargin: 40,
+                speed: 30,          // current speed (changes per wave)
+                descendAmount: 14
+            };
+            const INITIAL_INVADER_SPEED = 30; // baseline for restart
+
+            let invaderDir = 1;
+
+            const invaderFormation = { x: 0, y: 0, spriteW: 0, spriteH: 0, width: 0 };
+            const invaders = [];
+            let score = 0;
+
+            /* ================================================================
+               WEB AUDIO API – three procedural sound effects, no external files
+               ================================================================ */
+            const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
+            let audioCtx = null;
+
+            function ensureAudio() {
+                try {
+                    if (!AudioCtxClass) return null;
+                    if (!audioCtx) audioCtx = new AudioCtxClass();
+                    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+                    return audioCtx;
+                } catch (e) {
+                    return null;
+                }
+            }
+
+            function playSound(name) {
+                const ctx = ensureAudio();
+                if (!ctx) return;
+                const now = ctx.currentTime;
+                try {
+                    if (name === 'shoot') {
+                        // Player fire: quick descending beep
+                        const osc = ctx.createOscillator();
+                        const gain = ctx.createGain();
+                        osc.type = 'sine';
+                        osc.frequency.setValueAtTime(880, now);
+                        osc.frequency.exponentialRampToValueAtTime(600, now + 0.06);
+                        gain.gain.setValueAtTime(0.0001, now);
+                        gain.gain.exponentialRampToValueAtTime(0.18, now + 0.01);
+                        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+                        osc.connect(gain);
+                        gain.connect(ctx.destination);
+                        osc.start(now);
+                        osc.stop(now + 0.14);
+                    } else if (name === 'explosion') {
+                        // Invader hit: short noise burst
+                        const length = Math.floor(ctx.sampleRate * 0.36);
+                        const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+                        const data = buffer.getChannelData(0);
+                        for (let i = 0; i < length; i++) {
+                            data[i] = (Math.random() * 2 - 1) * Math.exp(-i / length * 5);
+                        }
+                        const src = ctx.createBufferSource();
+                        src.buffer = buffer;
+                        const gain = ctx.createGain();
+                        gain.gain.setValueAtTime(0.7, now);
+                        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+                        src.connect(gain);
+                        gain.connect(ctx.destination);
+                        src.start(now);
+                        src.stop(now + 0.37);
+                    } else if (name === 'gameover') {
+                        // Game over: longer descending dual‑tone
+                        const osc1 = ctx.createOscillator();
+                        const osc2 = ctx.createOscillator();
+                        const gain = ctx.createGain();
+                        osc1.type = 'sawtooth';
+                        osc2.type = 'sine';
+                        osc1.frequency.setValueAtTime(600, now);
+                        osc2.frequency.setValueAtTime(420, now);
+                        gain.gain.setValueAtTime(0.0001, now);
+                        gain.gain.linearRampToValueAtTime(0.28, now + 0.02);
+                        gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.4);
+                        osc1.connect(gain);
+                        osc2.connect(gain);
+                        gain.connect(ctx.destination);
+                        osc1.start(now);
+                        osc2.start(now);
+                        osc1.frequency.exponentialRampToValueAtTime(80, now + 1.0);
+                        osc2.frequency.exponentialRampToValueAtTime(60, now + 1.0);
+                        osc1.stop(now + 1.5);
+                        osc2.stop(now + 1.5);
+                    }
+                } catch (e) {
+                    // Ignore audio errors
+                }
+            }
+            /* ================================================================ */
+
+            function initInvaders() {
+                const rows = invaderConfig.rows;
+                const cols = invaderConfig.cols;
+                const scale = invaderConfig.scale;
+                const spacingX = invaderConfig.spacingX;
+
+                invaderFormation.spriteW = invaderSprites[0][0].length * scale;
+                invaderFormation.spriteH = invaderSprites[0].length * scale;
+                invaderFormation.height = rows * invaderFormation.spriteH + (rows - 1) * invaderConfig.spacingY;
+
+                const formationWidth = cols * invaderFormation.spriteW + (cols - 1) * spacingX;
+                const startX = Math.round((canvas.width - formationWidth) / 2);
+                const startY = invaderConfig.topMargin;
+
+                invaderFormation.x = startX;
+                invaderFormation.y = startY;
+                invaderFormation.width = formationWidth;
+
+                invaders.length = 0;
+                for (let r = 0; r < rows; r++) {
+                    for (let c = 0; c < cols; c++) {
+                        const type = r % invaderSprites.length;
+                        invaders.push({ row: r, col: c, type, scale, alive: true });
+                    }
+                }
+            }
+
+            /** Spawn a fresh formation with 20% increased speed */
+            function spawnNewWave() {
+                // Increase speed by 20% (rounded)
+                invaderConfig.speed = Math.round(invaderConfig.speed * 1.2);
+                // Reset direction and formation
+                invaderDir = 1;
+                initInvaders();
+            }
+
+            function drawSprite(ctx, sprite, x, y, scale, color) {
+                ctx.fillStyle = color;
+                for (let yy = 0; yy < sprite.length; yy++) {
+                    const row = sprite[yy];
+                    for (let xx = 0; xx < row.length; xx++) {
+                        if (row.charAt(xx) === '1') ctx.fillRect(x + xx * scale, y + yy * scale, scale, scale);
+                    }
+                }
+            }
+
+            const pixelFont = {
+                '0': ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+                '1': ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+                '2': ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+                '3': ["01110", "10001", "00001", "00110", "00001", "10001", "01110"],
+                '4': ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+                '5': ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+                '6': ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+                '7': ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+                '8': ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+                '9': ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+                'S': ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+                'C': ["00110", "01001", "10000", "10000", "10000", "01001", "00110"],
+                'O': ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+                'R': ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+                'E': ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+                ':': ["00000", "00100", "00100", "00000", "00100", "00100", "00000"],
+                ' ': ["00000", "00000", "00000", "00000", "00000", "00000", "00000"]
+            };
+
+            function drawPixelText(text, x, y, scale, color) {
+                const glyphW = 5,
+                    glyphH = 7,
+                    gap = 1;
+                let cx = x;
+                ctx.fillStyle = color;
+                for (let i = 0; i < String(text).length; i++) {
+                    const ch = String(text)[i].toUpperCase();
+                    const glyph = pixelFont[ch] || pixelFont[' '];
+                    for (let yy = 0; yy < glyphH; yy++) {
+                        const row = glyph[yy];
+                        for (let xx = 0; xx < glyphW; xx++) {
+                            if (row.charAt(xx) === '1') ctx.fillRect(cx + xx * scale, y + yy * scale, scale, scale);
+                        }
+                    }
+                    cx += (glyphW + gap) * scale;
+                }
+            }
+
+            function spawnPlayerBullet() {
+                const bx = ship.x + ship.width / 2;
+                const by = ship.y;
+                const speed = -500;
+                playerBullets.push({ x: bx, y: by, vy: speed, w: 2, h: 8 });
+                playSound('shoot');
+            }
+
+            function spawnInvaderBullet(inv) {
+                const x = Math.round(invaderFormation.x + inv.col * (invaderFormation.spriteW + invaderConfig.spacingX));
+                const y = Math.round(invaderFormation.y + inv.row * (invaderFormation.spriteH + invaderConfig.spacingY));
+                const bx = x + invaderFormation.spriteW / 2;
+                const by = y + invaderFormation.spriteH;
+                const speed = 220;
+                invaderBullets.push({ x: bx, y: by, vy: speed, w: 3, h: 8 });
+            }
+
+            window.addEventListener('keydown', (e) => {
+                if (e.code === 'ArrowLeft') { keys.left = true; e.preventDefault(); }
+                if (e.code === 'ArrowRight') { keys.right = true; e.preventDefault(); }
+                if (e.code === 'Space') {
+                    e.preventDefault();
+                    if (!gameOver && playerFireCooldown <= 0) { spawnPlayerBullet(); playerFireCooldown = 0.25; }
+                }
+            });
+
+            window.addEventListener('keyup', (e) => {
+                if (e.code === 'ArrowLeft') keys.left = false;
+                if (e.code === 'ArrowRight') keys.right = false;
+            });
+
+            let lastTime = performance.now();
+
+            function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+            function update(dt) {
+                if (gameOver) return;
+
+                if (playerFireCooldown > 0) playerFireCooldown -= dt;
+                invaderFireTimer -= dt;
+                if (invaderFireTimer <= 0) {
+                    const alive = invaders.filter(i => i.alive);
+                    if (alive.length > 0) { const pick = alive[Math.floor(Math.random() * alive.length)]; spawnInvaderBullet(pick); }
+                    invaderFireTimer = 0.5 + Math.random() * 1.5;
+                }
+
+                // Player movement
+                let dir = 0;
+                if (keys.left) dir -= 1;
+                if (keys.right) dir += 1;
+                ship.x += dir * ship.speed * dt;
+                ship.x = clamp(ship.x, 0, canvas.width - ship.width);
+
+                // Invader movement
+                invaderFormation.x += invaderDir * invaderConfig.speed * dt;
+                const left = invaderFormation.x;
+                const right = invaderFormation.x + invaderFormation.width;
+                if (left <= 0 && invaderDir < 0) {
+                    invaderFormation.x = 0;
+                    invaderDir = 1;
+                    invaderFormation.y += invaderConfig.descendAmount;
+                } else if (right >= canvas.width && invaderDir > 0) {
+                    invaderFormation.x = canvas.width - invaderFormation.width;
+                    invaderDir = -1;
+                    invaderFormation.y += invaderConfig.descendAmount;
+                }
+
+                // Game over if invaders reach the bottom
+                if (invaderFormation.y + (invaderFormation.height || invaderFormation.spriteH) >= canvas.height) {
+                    showGameOver();
+                    return;
+                }
+
+                // Move bullets
+                for (let b of playerBullets) b.y += b.vy * dt;
+                playerBullets = playerBullets.filter(b => b.y + b.h >= 0);
+                for (let b of invaderBullets) b.y += b.vy * dt;
+                invaderBullets = invaderBullets.filter(b => b.y <= canvas.height + 10);
+
+                // Player bullets vs invaders
+                for (let bi = playerBullets.length - 1; bi >= 0; bi--) {
+                    const b = playerBullets[bi];
+                    let hit = false;
+                    for (let ii = 0; ii < invaders.length; ii++) {
+                        const inv = invaders[ii];
+                        if (!inv.alive) continue;
+                        const x = Math.round(invaderFormation.x + inv.col * (invaderFormation.spriteW + invaderConfig.spacingX));
+                        const y = Math.round(invaderFormation.y + inv.row * (invaderFormation.spriteH + invaderConfig.spacingY));
+                        const w = invaderFormation.spriteW;
+                        const h = invaderFormation.spriteH;
+                        if (b.x >= x && b.x <= x + w && b.y >= y && b.y <= y + h) {
+                            inv.alive = false;
+                            playSound('explosion');
+                            score += 10;
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if (hit) playerBullets.splice(bi, 1);
+                }
+
+                // Check for wave completion – all invaders destroyed
+                if (invaders.length > 0 && invaders.every(inv => !inv.alive)) {
+                    spawnNewWave();
+                }
+
+                // Invader bullets vs player
+                for (let bi = invaderBullets.length - 1; bi >= 0; bi--) {
+                    const b = invaderBullets[bi];
+                    if (b.x >= ship.x && b.x <= ship.x + ship.width && b.y >= ship.y && b.y <= ship.y + ship.height) {
+                        invaderBullets.splice(bi, 1);
+                        lives -= 1;
+                        if (lives <= 0) {
+                            showGameOver();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            function render() {
+                ctx.fillStyle = '#000';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                // Draw invaders
+                for (let i = 0; i < invaders.length; i++) {
+                    const inv = invaders[i];
+                    if (!inv.alive) continue;
+                    const sprite = invaderSprites[inv.type];
+                    const color = invaderColors[inv.type % invaderColors.length];
+                    const x = Math.round(invaderFormation.x + inv.col * (invaderFormation.spriteW + invaderConfig.spacingX));
+                    const y = Math.round(invaderFormation.y + inv.row * (invaderFormation.spriteH + invaderConfig.spacingY));
+                    drawSprite(ctx, sprite, x, y, inv.scale, color);
+                }
+
+                // Draw ship
+                ctx.fillStyle = '#fff';
+                ctx.fillRect(Math.round(ship.x), ship.y, ship.width, ship.height);
+
+                // Player bullets
+                ctx.fillStyle = '#fff';
+                for (let b of playerBullets) ctx.fillRect(Math.round(b.x - b.w / 2), Math.round(b.y - b.h), b.w, b.h);
+
+                // Invader bullets
+                ctx.fillStyle = '#f33';
+                for (let b of invaderBullets) ctx.fillRect(Math.round(b.x - b.w / 2), Math.round(b.y), b.w, b.h);
+
+                // UI (score and lives)
+                drawPixelText('SCORE:', 8, 8, 2, '#fff');
+                drawPixelText(String(score), 8 + (6 * 2) * 6, 8, 2, '#fff');
+                drawPixelText(String(lives), 8, 8 + (8 * 2) + 6, 2, '#fff');
+            }
+
+            function showGameOver() {
+                if (gameOver) return;
+                gameOver = true;
+                playSound('gameover');
+                const overlay = document.getElementById('gameOverOverlay');
+                const finalScore = document.getElementById('finalScore');
+                if (finalScore) finalScore.textContent = String(score);
+                if (overlay) overlay.style.display = 'flex';
+            }
+
+            function hideGameOver() {
+                const overlay = document.getElementById('gameOverOverlay');
+                if (overlay) overlay.style.display = 'none';
+            }
+
+            function resetGame() {
+                hideGameOver();
+                playerBullets = [];
+                invaderBullets = [];
+                lives = 3;
+                score = 0;
+                invaderDir = 1;
+                playerFireCooldown = 0;
+                invaderFireTimer = 0.5 + Math.random() * 1.5;
+                gameOver = false;
+
+                // Reset invader speed to baseline
+                invaderConfig.speed = INITIAL_INVADER_SPEED;
+
+                initInvaders();
+                lastTime = performance.now();
+                requestAnimationFrame(loop);
+            }
+
+            function loop(now) {
+                const dt = (now - lastTime) / 1000;
+                lastTime = now;
+                update(dt);
+                render();
+                if (!gameOver) requestAnimationFrame(loop);
+            }
+
+            // Start the first wave
+            initInvaders();
+
+            // Click-to-kill for testing (still functional)
+            canvas.addEventListener('mousedown', (e) => {
+                const rect = canvas.getBoundingClientRect();
+                const mx = e.clientX - rect.left;
+                const my = e.clientY - rect.top;
+                for (let i = 0; i < invaders.length; i++) {
+                    const inv = invaders[i];
+                    if (!inv.alive) continue;
+                    const x = Math.round(invaderFormation.x + inv.col * (invaderFormation.spriteW + invaderConfig.spacingX));
+                    const y = Math.round(invaderFormation.y + inv.row * (invaderFormation.spriteH + invaderConfig.spacingY));
+                    const w = invaderFormation.spriteW;
+                    const h = invaderFormation.spriteH;
+                    if (mx >= x && mx < x + w && my >= y && my < y + h) {
+                        inv.alive = false;
+                        playSound('explosion');
+                        score += 10;
+                        break;
+                    }
+                }
+            });
+
+            const playAgainBtn = document.getElementById('playAgainBtn');
+            if (playAgainBtn) playAgainBtn.addEventListener('click', resetGame);
+
+            requestAnimationFrame(loop);
+        })();
+    </script>
+</body>
+</html>
